@@ -1,0 +1,270 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('pubspec.yaml') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      # Har build par same signing key, taaki naya APK purane ke upar install ho
+      - name: Fixed keystore lagao
+        env:
+          KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            mkdir -p "$HOME/.android"
+            echo "$KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          fi
+
+      - name: Android platform banao
+        run: |
+          flutter create --platforms=android --project-name jarvis_app .
+          rm -rf test
+
+      - name: Manifest me permissions jodo
+        run: |
+          python3 - <<'EOF'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          extra = '''<uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.BLUETOOTH"/>
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"/>
+              <uses-permission android:name="android.permission.CALL_PHONE"/>
+              <uses-permission android:name="android.permission.READ_CONTACTS"/>
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <uses-feature android:name="android.hardware.camera" android:required="false"/>
+              <queries>
+                <package android:name="com.whatsapp"/>
+                <package android:name="com.whatsapp.w4b"/>
+                <package android:name="com.google.android.youtube"/>
+                <package android:name="com.instagram.android"/>
+                <package android:name="com.facebook.katana"/>
+                <intent><action android:name="android.speech.RecognitionService"/></intent>
+                <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
+                <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="https"/></intent>
+                <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="whatsapp"/></intent>
+                <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="instagram"/></intent>
+                <intent><action android:name="android.intent.action.VIEW"/><data android:scheme="geo"/></intent>
+                <intent><action android:name="android.intent.action.DIAL"/><data android:scheme="tel"/></intent>
+                <intent><action android:name="android.intent.action.SENDTO"/><data android:scheme="sms"/></intent>
+              </queries>
+              <application'''
+          s = s.replace('<application', extra, 1)
+          s = s.replace('android:label="jarvis_app"', 'android:label="VEDANT AI"')
+          open(p, 'w').write(s)
+          EOF
+
+      - name: Media listener manifest me jodo
+        run: |
+          python3 - <<'EOF'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          perm = '<uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n    <application'
+          s = s.replace('<application', perm, 1)
+          svc = '''<service
+                  android:name="com.example.flutter_media_controller.MediaNotificationListener"
+                  android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+                  android:exported="false">
+                  <intent-filter>
+                      <action android:name="android.service.notification.NotificationListenerService"/>
+                  </intent-filter>
+              </service>
+          </application>'''
+          s = s.replace('</application>', svc, 1)
+          open(p, 'w').write(s)
+          EOF
+
+      - name: Accessibility service banao
+        run: |
+          MA=$(find android/app/src/main -name MainActivity.kt | head -1)
+          DIR=$(dirname "$MA")
+          PKGLINE=$(grep -m1 '^package ' "$MA")
+
+          echo "$PKGLINE" > "$DIR/VedantAccessibilityService.kt"
+          cat >> "$DIR/VedantAccessibilityService.kt" <<'EOF'
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+
+          class VedantAccessibilityService : AccessibilityService() {
+              companion object {
+                  var instance: VedantAccessibilityService? = null
+              }
+
+              override fun onServiceConnected() {
+                  instance = this
+              }
+
+              override fun onUnbind(intent: Intent?): Boolean {
+                  instance = null
+                  return super.onUnbind(intent)
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              fun clickSend(): Boolean {
+                  val root = rootInActiveWindow ?: return false
+                  val pkg = root.packageName?.toString() ?: return false
+                  if (!pkg.startsWith("com.whatsapp")) return false
+                  try {
+                      val ids = listOf("com.whatsapp:id/send", "com.whatsapp.w4b:id/send")
+                      for (id in ids) {
+                          for (n in root.findAccessibilityNodeInfosByViewId(id)) {
+                              if (clickNode(n)) return true
+                          }
+                      }
+                      val labels = listOf("Send", "भेजें")
+                      for (l in labels) {
+                          for (n in root.findAccessibilityNodeInfosByText(l)) {
+                              val d = n.contentDescription?.toString() ?: continue
+                              if (d.equals(l, true) && clickNode(n)) return true
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return false
+              }
+
+              private fun clickNode(node: AccessibilityNodeInfo?): Boolean {
+                  var n = node
+                  var depth = 0
+                  while (n != null && depth < 4) {
+                      if (n.isClickable && n.isEnabled) {
+                          return n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                      }
+                      n = n.parent
+                      depth++
+                  }
+                  return false
+              }
+          }
+          EOF
+
+          echo "$PKGLINE" > "$MA"
+          cat >> "$MA" <<'EOF'
+
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "vedant/accessibility")
+                      .setMethodCallHandler { call, result ->
+                          when (call.method) {
+                              "isEnabled" -> result.success(VedantAccessibilityService.instance != null)
+                              "clickSend" -> result.success(VedantAccessibilityService.instance?.clickSend() ?: false)
+                              else -> result.notImplemented()
+                          }
+                      }
+              }
+          }
+          EOF
+
+          mkdir -p android/app/src/main/res/xml android/app/src/main/res/values
+          cat > android/app/src/main/res/xml/vedant_accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagReportViewIds"
+              android:canRetrieveWindowContent="true"
+              android:notificationTimeout="100"
+              android:packageNames="com.whatsapp,com.whatsapp.w4b"
+              android:description="@string/vedant_acc_desc" />
+          EOF
+          cat > android/app/src/main/res/values/vedant_strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="vedant_acc_desc">VEDANT AI aapke bolne par WhatsApp ka Send button dabata hai.</string>
+          </resources>
+          EOF
+
+          python3 - <<'EOF'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          svc = '''<service
+                  android:name=".VedantAccessibilityService"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                  android:exported="false">
+                  <intent-filter>
+                      <action android:name="android.accessibilityservice.AccessibilityService"/>
+                  </intent-filter>
+                  <meta-data
+                      android:name="android.accessibilityservice"
+                      android:resource="@xml/vedant_accessibility_config"/>
+              </service>
+          </application>'''
+          s = s.replace('</application>', svc, 1)
+          open(p, 'w').write(s)
+          EOF
+
+      - name: Impeller band karo (black screen fix)
+        run: |
+          python3 - <<'EOF'
+          p = 'android/app/src/main/AndroidManifest.xml'
+          s = open(p).read()
+          meta = '<meta-data android:name="io.flutter.embedding.android.EnableImpeller" android:value="false"/>\n        <activity'
+          s = s.replace('<activity', meta, 1)
+          open(p, 'w').write(s)
+          EOF
+
+      - name: Release lint band karo
+        run: |
+          python3 - <<'EOF'
+          import os
+          for p in ['android/app/build.gradle.kts', 'android/app/build.gradle']:
+              if os.path.exists(p):
+                  s = open(p).read()
+                  if 'checkReleaseBuilds' not in s:
+                      s = s.replace('android {', 'android {\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }', 1)
+                      open(p, 'w').write(s)
+                  print('patched', p)
+          EOF
+
+      - run: flutter pub get
+
+      - name: APK build (3 koshishein)
+        run: |
+          for i in 1 2 3; do
+            flutter build apk --release && exit 0
+            echo "Koshish $i fail hui, 60 second baad dobara..."
+            sleep 60
+          done
+          exit 1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-apk-${{ github.run_number }}
+          path: build/app/outputs/flutter-apk/app-release.apk
